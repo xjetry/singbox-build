@@ -1,0 +1,161 @@
+name: Build xray
+
+# Builds XTLS/Xray-core at one upstream tag with xray/loopback-stats.patch
+# applied and publishes it as release xray-<tag>+sb.<N>.
+#
+# Unlike build.yml and build-mbox.yml this does not follow upstream's latest
+# release. The patch is verified against the one upstream commit named in
+# xray/UPSTREAM (pinned by downstream), so a build runs when that file, the
+# patch or this workflow changes on main, or when started by hand. A release
+# tag is published once: changing the patch means raising its patch level,
+# which makes a new tag.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'xray/loopback-stats.patch'
+      - 'xray/UPSTREAM'
+      - '.github/workflows/build-xray.yml'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-xray
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout this repository
+        uses: actions/checkout@v4
+        with:
+          path: build-repo
+
+      - name: Decide upstream commit and version
+        id: up
+        run: |
+          set -euo pipefail
+          patch=build-repo/xray/loopback-stats.patch
+          read -r tag commit < build-repo/xray/UPSTREAM
+          [ -n "$tag" ] && [ -n "$commit" ] || { echo "xray/UPSTREAM must hold one line: <upstream tag> <full commit>" >&2; exit 1; }
+          # The patch names the commit it was made against; it has to be the one UPSTREAM pins.
+          grep -qxF "Upstream: XTLS/Xray-core $tag, commit $commit" "$patch" ||
+            { echo "$patch was not made against $tag ($commit); update its Upstream line or xray/UPSTREAM" >&2; exit 1; }
+          # The patch level is the build metadata the patch adds to the version line.
+          level="$(sed -n 's/^+.*serial\.Concat("Xray ", Version(), "+\(sb\.[0-9][0-9]*\)".*/\1/p' "$patch")"
+          [ -n "$level" ] || { echo "$patch does not mark the version with +sb.N" >&2; exit 1; }
+          version="$tag+$level"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "release_tag=xray-$version" >> "$GITHUB_OUTPUT"
+          echo "building xray $version from $tag ($commit)"
+
+      - name: Skip a version already released here
+        id: exists
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.up.outputs.release_tag }}
+        run: |
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "release $RELEASE_TAG already exists; raise the patch level to publish other bytes"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout xray ${{ steps.up.outputs.tag }}
+        if: steps.exists.outputs.skip != 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: XTLS/Xray-core
+          ref: ${{ steps.up.outputs.tag }}
+          path: xray
+
+      - name: Check the tag still points at the pinned commit
+        if: steps.exists.outputs.skip != 'true'
+        env:
+          WANT: ${{ steps.up.outputs.commit }}
+        run: |
+          set -euo pipefail
+          got="$(git -C xray rev-parse HEAD)"
+          [ "$got" = "$WANT" ] || { echo "upstream tag points at $got, xray/UPSTREAM pins $WANT" >&2; exit 1; }
+
+      - name: Apply the patch
+        if: steps.exists.outputs.skip != 'true'
+        run: git -C xray apply --whitespace=nowarn "$GITHUB_WORKSPACE/build-repo/xray/loopback-stats.patch"
+
+      - name: Setup Go
+        if: steps.exists.outputs.skip != 'true'
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: xray/go.mod
+          check-latest: true
+
+      - name: Test the patched packages
+        if: steps.exists.outputs.skip != 'true'
+        working-directory: xray
+        run: go test -count=1 ./app/dispatcher/... ./proxy/loopback/... ./common/session/... ./core/...
+
+      - name: Build
+        if: steps.exists.outputs.skip != 'true'
+        working-directory: xray
+        env:
+          VERSION: ${{ steps.up.outputs.version }}
+          COMMIT: ${{ steps.up.outputs.commit }}
+          CGO_ENABLED: '0'
+        run: |
+          set -euo pipefail
+          # Same flags as upstream's release build. core.build is the short commit
+          # (upstream's `git describe --always` would read -dirty once patched).
+          commid="${COMMIT:0:7}"
+          plain="${VERSION#v}"
+          dist="$GITHUB_WORKSPACE/dist"
+          mkdir -p "$dist"
+          for arch in amd64 arm64; do
+            echo "::group::build linux/$arch"
+            name="xray-$plain-linux-$arch"
+            mkdir -p "$dist/$name"
+            GOOS=linux GOARCH="$arch" go build -v -trimpath -buildvcs=false -gcflags="all=-l=4" \
+              -ldflags "-X github.com/xtls/xray-core/core.build=$commid -s -w -buildid=" \
+              -o "$dist/$name/xray" ./main
+            # MPL-2.0 3.1/3.2: recipients learn the license and where the source is.
+            cp LICENSE "$dist/$name/LICENSE"
+            tar -C "$dist" -czf "$dist/$name.tar.gz" "$name"
+            rm -r "$dist/${name:?}"
+            echo "::endgroup::"
+          done
+          # The runner is amd64: the built binary has to report the marked version.
+          check="$(mktemp -d)"
+          tar -C "$check" -xzf "$dist/xray-$plain-linux-amd64.tar.gz"
+          first="$("$check/xray-$plain-linux-amd64/xray" version | sed -n 1p)"
+          case "$first" in
+            "Xray $plain "*) echo "built: $first" ;;
+            *) echo "built xray reports \"$first\", want \"Xray $plain ...\"" >&2; exit 1 ;;
+          esac
+          cp "$GITHUB_WORKSPACE/build-repo/xray/loopback-stats.patch" "$dist/loopback-stats.patch"
+          (cd "$dist" && sha256sum ./*.tar.gz loopback-stats.patch > checksums.sha256)
+          ls -lh "$dist"
+
+      - name: Create release
+        if: steps.exists.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.up.outputs.release_tag }}
+          TAG: ${{ steps.up.outputs.tag }}
+          COMMIT: ${{ steps.up.outputs.commit }}
+          VERSION: ${{ steps.up.outputs.version }}
+        run: |
+          set -euo pipefail
+          gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+            --title "xray $VERSION" \
+            --notes "xray $TAG ($COMMIT) with loopback-stats.patch applied: a connection that passes through a loopback outbound is counted once in the per-user traffic stats instead of twice.
+
+          Source: upstream commit $COMMIT plus loopback-stats.patch, attached to this release. Licensed under MPL-2.0 (LICENSE in each archive).
+
+          Upstream release: https://github.com/XTLS/Xray-core/releases/tag/$TAG" \
+            dist/*.tar.gz dist/loopback-stats.patch dist/checksums.sha256

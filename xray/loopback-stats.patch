@@ -1,0 +1,162 @@
+loopback-stats.patch (patch level sb.1)
+
+Upstream: XTLS/Xray-core v26.7.28, commit 5ca6f4b7d4dc20a881d4330e498892697627ec0c
+
+What it fixes:
+- The loopback outbound (proxy/loopback) hands a connection back to the
+  dispatcher with a copy of the inbound session. The dispatcher wraps every
+  dispatched link with the per-user uplink/downlink counters and registers the
+  user's online IP (getLink and WrapLink in app/dispatcher/default.go), so a
+  connection that passes through a loopback outbound is counted twice: the
+  user>>>EMAIL>>>traffic>>>uplink/downlink counters read exactly twice the
+  bytes carried, for every inbound protocol, TCP and UDP alike.
+- The loopback outbound now marks the session copy it dispatches again
+  (session.Inbound.Loopback), and the dispatcher skips the per-user counters
+  and the online-IP registration for a marked session. Nothing else changes:
+  the second dispatch still routes by the original inbound user, sniffing and
+  dialing are as before, and connections that do not pass through a loopback
+  outbound are counted exactly as upstream counts them.
+- app/dispatcher/loopback_stats_test.go checks WrapLink on both kinds of
+  session.
+
+Version mark:
+- The first line of `xray version` carries semver build metadata after the
+  upstream version, e.g. "Xray 26.7.28+sb.1 (Xray, Penetrates Everything.)
+  ...". N in +sb.N is the patch level; a build that reports no +sb.N is not
+  patched. Only VersionStatement changes: Version() and Version_x/y/z stay
+  upstream's, since REALITY handshakes, version constraints in configs and the
+  startup log read them.
+- Raise the patch level in the VersionStatement hunk whenever this patch
+  changes.
+
+Applying: git apply skips this text and applies the diffs below to a checkout
+of the upstream commit above.
+
+diff --git a/app/dispatcher/default.go b/app/dispatcher/default.go
+index 2717df5..99dc534 100644
+--- a/app/dispatcher/default.go
++++ b/app/dispatcher/default.go
+@@ -158,7 +158,7 @@ func (d *DefaultDispatcher) getLink(ctx context.Context) (*transport.Link, *tran
+ 		user = sessionInbound.User
+ 	}
+ 
+-	if user != nil && len(user.Email) > 0 {
++	if user != nil && len(user.Email) > 0 && !sessionInbound.Loopback {
+ 		p := d.policy.ForLevel(user.Level)
+ 		if p.Stats.UserUplink {
+ 			name := "user>>>" + user.Email + ">>>traffic>>>uplink"
+@@ -196,7 +196,7 @@ func WrapLink(ctx context.Context, policyManager policy.Manager, statsManager st
+ 
+ 	link.Reader = &buf.TimeoutWrapperReader{Reader: link.Reader}
+ 
+-	if user != nil && len(user.Email) > 0 {
++	if user != nil && len(user.Email) > 0 && !sessionInbound.Loopback {
+ 		p := policyManager.ForLevel(user.Level)
+ 		if p.Stats.UserUplink {
+ 			name := "user>>>" + user.Email + ">>>traffic>>>uplink"
+diff --git a/app/dispatcher/loopback_stats_test.go b/app/dispatcher/loopback_stats_test.go
+new file mode 100644
+index 0000000..3ed29ec
+--- /dev/null
++++ b/app/dispatcher/loopback_stats_test.go
+@@ -0,0 +1,60 @@
++package dispatcher_test
++
++import (
++	"context"
++	"testing"
++
++	. "github.com/xtls/xray-core/app/dispatcher"
++	"github.com/xtls/xray-core/app/policy"
++	"github.com/xtls/xray-core/app/stats"
++	"github.com/xtls/xray-core/common/net"
++	"github.com/xtls/xray-core/common/protocol"
++	"github.com/xtls/xray-core/common/session"
++	"github.com/xtls/xray-core/transport"
++	"github.com/xtls/xray-core/transport/pipe"
++)
++
++// A connection the loopback outbound dispatches again carries the inbound
++// user of its first dispatch, which already counted the user's traffic and
++// online IP. WrapLink counts them only for a connection that is not such a
++// copy.
++func TestWrapLinkSkipsUserStatsOnLoopback(t *testing.T) {
++	for _, tc := range []struct {
++		name     string
++		loopback bool
++		want     bool
++	}{
++		{name: "first dispatch", loopback: false, want: true},
++		{name: "loopback dispatch", loopback: true, want: false},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			sm, err := stats.NewManager(context.Background(), &stats.Config{})
++			if err != nil {
++				t.Fatal(err)
++			}
++			pm, err := policy.New(context.Background(), &policy.Config{Level: map[uint32]*policy.Policy{
++				0: {Stats: &policy.Policy_Stats{UserUplink: true, UserDownlink: true, UserOnline: true}},
++			}})
++			if err != nil {
++				t.Fatal(err)
++			}
++			ctx, cancel := context.WithCancel(context.Background())
++			defer cancel()
++			ctx = session.ContextWithInbound(ctx, &session.Inbound{
++				Source:   net.TCPDestination(net.ParseAddress("192.0.2.1"), 1234),
++				User:     &protocol.MemoryUser{Email: "u@d"},
++				Loopback: tc.loopback,
++			})
++			r, w := pipe.New()
++			WrapLink(ctx, pm, sm, &transport.Link{Reader: r, Writer: w})
++			for _, name := range []string{"user>>>u@d>>>traffic>>>uplink", "user>>>u@d>>>traffic>>>downlink"} {
++				if got := sm.GetCounter(name) != nil; got != tc.want {
++					t.Errorf("counter %s registered = %v, want %v", name, got, tc.want)
++				}
++			}
++			if got := sm.GetOnlineMap("user>>>u@d>>>online") != nil; got != tc.want {
++				t.Errorf("online map registered = %v, want %v", got, tc.want)
++			}
++		})
++	}
++}
+diff --git a/common/session/session.go b/common/session/session.go
+index b5f163f..d3f2301 100644
+--- a/common/session/session.go
++++ b/common/session/session.go
+@@ -56,6 +56,10 @@ type Inbound struct {
+ 	// CanSpliceCopy is a property for this connection
+ 	// 1 = can, 2 = after processing protocol info should be able to, 3 = cannot
+ 	CanSpliceCopy int
++	// Loopback is set on the copy the loopback outbound dispatches again. The
++	// first dispatch already counted the user's traffic and online IP for this
++	// connection, so the dispatcher does not count them a second time.
++	Loopback bool
+ }
+ 
+ // Outbound is the metadata of an outbound connection.
+diff --git a/core/core.go b/core/core.go
+index db5d4af..4b74863 100644
+--- a/core/core.go
++++ b/core/core.go
+@@ -66,7 +66,7 @@ func Version() string {
+ // VersionStatement returns a list of strings representing the full version info.
+ func VersionStatement() []string {
+ 	return []string{
+-		serial.Concat("Xray ", Version(), " (", codename, ") ", build, " (", runtime.Version(), " ", runtime.GOOS, "/", runtime.GOARCH, ")"),
++		serial.Concat("Xray ", Version(), "+sb.1", " (", codename, ") ", build, " (", runtime.Version(), " ", runtime.GOOS, "/", runtime.GOARCH, ")"),
+ 		intro,
+ 	}
+ }
+diff --git a/proxy/loopback/loopback.go b/proxy/loopback/loopback.go
+index 1854964..7bf0ced 100644
+--- a/proxy/loopback/loopback.go
++++ b/proxy/loopback/loopback.go
+@@ -41,6 +41,7 @@ func (l *Loopback) Process(ctx context.Context, link *transport.Link, _ internet
+ 		*inbound = *originInbound
+ 	}
+ 	inbound.Tag = l.inboundTag
++	inbound.Loopback = true
+ 	ctx = session.ContextWithInbound(ctx, inbound)
+ 
+ 	err := l.dispatcherInstance.DispatchLink(ctx, destination, link)
