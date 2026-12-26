@@ -1,0 +1,65 @@
+no-early-conn-write-wait.patch (patch level sb.1)
+
+Upstream: SagerNet/sing-box v1.14.11
+
+The wait this removes was added upstream in v1.14.5 by commit
+46af2314fa62fce508dd72df6d0aef4b06eab61a ("Wait for client payload before
+kicking early conn handshake"); v1.14.4 and earlier do not have it.
+
+What it changes:
+- route/conn.go NewConnection, upload direction: upstream (since v1.14.5) waits
+  up to C.ReadPayloadTimeout (300ms) for the client's first payload before it
+  writes the handshake of an outbound that carries its handshake in the first
+  write (NeedHandshakeForWrite: the ones whose header rides the first packet,
+  such as VLESS, Shadowsocks and Snell). The wait coalesces that header with
+  the client's first payload into one packet, saving a round trip for
+  client-first protocols; but for server-first destinations (the peer speaks
+  first: SSH, SMTP, MySQL and the like) the client sends nothing, so every new
+  connection pays the full 300ms before its first byte, and the same wait,
+  landing mid-record on a Snell inbound that is reading a half record,
+  misframes the stream and drops the connection.
+- This patch takes the upload direction back to the pre-v1.14.5 behavior: when
+  the inbound already has the client's first payload cached it is still written
+  with the handshake (the coalescing fast path is kept, ReadCached in
+  kickWriteHandshake), but with no cached payload the handshake is written at
+  once instead of waiting. Nothing else changes: the download direction never
+  waited; the half-close handling that lets a download outlive the client's
+  CloseWrite is unchanged (it runs in connectionCopy on EOF); and the two fixes
+  that arrived over the same version range stay in — the padding is zeroed in
+  the shadowsocks dependency and the UDP/QUIC sniff buffer bound is in
+  route.go, neither touched here.
+- The change is one line (the waitPayload guard becomes a constant false) plus
+  dropping the import it orphans. The read-wait block and its EOF shortcut
+  remain in kickWriteHandshake, reached only when waitPayload is true, which it
+  no longer is on this path.
+
+Version mark:
+- The build stamps github.com/sagernet/sing-box/constant.Version via -ldflags
+  with the upstream version plus "+sb.<N>" build metadata (N the patch level),
+  so `sing-box version` reports e.g. "sing-box version 1.14.11+sb.1". A build
+  reporting no "+sb.<N>" is not patched. Raise N whenever this patch changes.
+
+Applying: git apply skips this text and applies the diff below to a checkout of
+the upstream release above.
+
+diff --git a/route/conn.go b/route/conn.go
+index 66bdcf0..bb3b189 100644
+--- a/route/conn.go
++++ b/route/conn.go
+@@ -15,7 +15,6 @@ import (
+ 
+ 	"github.com/sagernet/sing-box/adapter"
+ 	"github.com/sagernet/sing-box/common/dialer"
+-	"github.com/sagernet/sing-box/common/sniff"
+ 	"github.com/sagernet/sing-box/common/tlsfragment"
+ 	"github.com/sagernet/sing-box/common/tlsspoof"
+ 	"github.com/sagernet/sing-box/common/urltest"
+@@ -158,7 +157,7 @@ func (m *ConnectionManager) NewConnection(ctx context.Context, this N.Dialer, co
+ 	if closed, _ := m.kickWriteHandshake(ctx, remoteConn, conn, false, true, &done, onClose); closed {
+ 		return
+ 	}
+-	waitPayload := !sniff.Skip(&metadata) && !E.IsTimeout(metadata.SniffError)
++	waitPayload := false
+ 	closed, sourceEOF := m.kickWriteHandshake(ctx, conn, remoteConn, waitPayload, false, &done, onClose)
+ 	if closed {
+ 		return

@@ -1,0 +1,211 @@
+name: Build patched sing-box
+
+# Builds SagerNet/sing-box at the upstream tag named in UPSTREAM_PATCHED with
+# every file of patches/ applied, in the order of their names, and releases it
+# under <tag>+sb.<N>, where N is the patch level the patches carry. The build
+# tags and the archive layout are the same as the plain sing-box build in
+# build.yml, so the patched release is a drop-in for the plain one; the only
+# differences are the applied patches and the +sb.<N> build metadata on the
+# version. Started by hand; with publish it creates the release, otherwise the
+# build is only kept as an artifact of the run. A tag is released once: other
+# contents need a new patch level, which makes a new tag.
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Create the release (otherwise the build is only kept as an artifact of this run)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-patched-sing-box
+  cancel-in-progress: false
+
+env:
+  # The same tag set the plain build ships (build.yml), so a patched release
+  # drops in without losing any capability. Keep the two in step.
+  BUILD_TAGS: with_gvisor,with_quic,with_dhcp,with_wireguard,with_utls,with_acme,with_clash_api,with_tailscale,with_v2ray_api,with_naive_outbound,with_purego
+  # The Go toolchain the patched build is pinned to, so the published binary is
+  # reproducible and does not drift with the runner's "stable".
+  GO_VERSION: '1.27.5'
+  # Patches apply in byte order of their names, whatever the runner's locale.
+  LC_ALL: C
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.up.outputs.tag }}
+      version: ${{ steps.patch.outputs.version }}
+      release_tag: ${{ steps.patch.outputs.release_tag }}
+    steps:
+      - name: Checkout this repository
+        uses: actions/checkout@v4
+        with:
+          path: build-repo
+
+      - name: Read the upstream tag
+        id: up
+        run: |
+          set -euo pipefail
+          tag="$(cat build-repo/UPSTREAM_PATCHED)"
+          [ -n "$tag" ] || { echo "UPSTREAM_PATCHED must hold the upstream tag to patch, e.g. v1.14.11" >&2; exit 1; }
+          # Each patch names the upstream release it was made against; it has to
+          # be the one UPSTREAM_PATCHED names. sing-box is fetched by tag, which
+          # the Go checksum database verifies for the consumer, so the header
+          # names the tag and no commit.
+          for patch in build-repo/patches/*.patch; do
+            grep -qxF "Upstream: SagerNet/sing-box $tag" "$patch" ||
+              { echo "$patch was not made against $tag; update its Upstream line or UPSTREAM_PATCHED" >&2; exit 1; }
+          done
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout sing-box ${{ steps.up.outputs.tag }}
+        uses: actions/checkout@v4
+        with:
+          repository: SagerNet/sing-box
+          ref: ${{ steps.up.outputs.tag }}
+          path: sing-box
+
+      - name: Apply the patches
+        id: patch
+        env:
+          TAG: ${{ steps.up.outputs.tag }}
+        run: |
+          set -euo pipefail
+          for patch in "$GITHUB_WORKSPACE"/build-repo/patches/*.patch; do
+            echo "applying $(basename "$patch")"
+            git -C sing-box apply --whitespace=nowarn "$patch"
+          done
+          # The patch level is the highest sb.<N> the patch headers carry (each
+          # header's first line ends "(patch level sb.<N>)"). Unlike xray, the
+          # level is not a source hunk: it rides constant.Version through
+          # -ldflags at build time (see the build step).
+          level="$(grep -hoE '\(patch level sb\.[0-9]+\)' "$GITHUB_WORKSPACE"/build-repo/patches/*.patch | grep -oE 'sb\.[0-9]+' | sort -t. -k2 -n | tail -1)"
+          [ -n "$level" ] || { echo "no patch carries a (patch level sb.N) header" >&2; exit 1; }
+          version="$TAG+$level"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "release_tag=$version" >> "$GITHUB_OUTPUT"
+          echo "building sing-box $version"
+
+      - name: Refuse a version already released here
+        if: inputs.publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.patch.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          # The list is read first, so an API failure stops the run instead of
+          # reading as "not released".
+          tags="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name')"
+          if grep -qxF "$RELEASE_TAG" <<<"$tags"; then
+            echo "release $RELEASE_TAG already exists; raise the patch level to publish other contents" >&2
+            exit 1
+          fi
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          check-latest: false
+          cache-dependency-path: sing-box/go.sum
+
+      - name: Fetch libcronet.so
+        working-directory: sing-box
+        run: |
+          set -euo pipefail
+          CRONET_GO_VERSION="$(cat .github/CRONET_GO_VERSION)"
+          mkdir -p cronet-lib
+          git init cronet-lib
+          git -C cronet-lib remote add origin https://github.com/sagernet/cronet-go.git
+          git -C cronet-lib sparse-checkout set --no-cone \
+            /lib/linux_amd64/libcronet.so \
+            /lib/linux_arm64/libcronet.so
+          git -C cronet-lib fetch --depth=1 --filter=blob:none origin "$CRONET_GO_VERSION"
+          git -C cronet-lib checkout FETCH_HEAD
+
+      - name: Build
+        working-directory: sing-box
+        env:
+          VERSION: ${{ steps.patch.outputs.version }}
+          CGO_ENABLED: '0'
+        run: |
+          set -euo pipefail
+          plain="${VERSION#v}"
+          dist="$GITHUB_WORKSPACE/dist"
+          mkdir -p "$dist"
+          for arch in amd64 arm64; do
+            echo "::group::build linux/$arch"
+            name="sing-box-$plain-linux-$arch"
+            mkdir -p "$dist/$name"
+            GOOS=linux GOARCH="$arch" go build -v -trimpath \
+              -tags "$BUILD_TAGS" \
+              -ldflags "-X github.com/sagernet/sing-box/constant.Version=$plain -s -w -buildid=" \
+              -o "$dist/$name/sing-box" ./cmd/sing-box
+            cp "cronet-lib/lib/linux_${arch}/libcronet.so" "$dist/$name/"
+            tar -C "$dist" -czf "$dist/$name.tar.gz" "$name"
+            rm -r "${dist:?}/${name:?}"
+            echo "::endgroup::"
+          done
+          # The runner is amd64: unpack the built archive and check the binary
+          # reports the marked version.
+          tmp="$(mktemp -d)"
+          tar -C "$tmp" -xzf "$dist/sing-box-$plain-linux-amd64.tar.gz"
+          got="$("$tmp/sing-box-$plain-linux-amd64/sing-box" version | sed -n 1p)"
+          case "$got" in
+            "sing-box version $plain") echo "built: $got" ;;
+            *) echo "built sing-box reports \"$got\", want \"sing-box version $plain\"" >&2; exit 1 ;;
+          esac
+          cp "$GITHUB_WORKSPACE"/build-repo/patches/*.patch "$dist/"
+          (cd "$dist" && sha256sum ./*.tar.gz ./*.patch > checksums.sha256)
+          ls -lh "$dist"
+          cat "$dist/checksums.sha256"
+
+      - name: Keep the build
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.patch.outputs.release_tag }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    if: inputs.publish
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Fetch the build
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.build.outputs.release_tag }}
+          path: dist
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.build.outputs.release_tag }}
+          TAG: ${{ needs.build.outputs.tag }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum -c checksums.sha256)
+          patches="$(cd dist && printf -- '- %s\n' *.patch)"
+          # --latest=false: the plain build of the newest upstream release stays
+          # the repository's latest release.
+          gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --latest=false \
+            --title "sing-box $VERSION" \
+            --notes "sing-box $TAG with these patches applied in order; the header of each says what it changes and why:
+
+          $patches
+
+          Built with tags: \`$BUILD_TAGS\`. The version metadata +sb.<N> rides constant.Version through -ldflags; the binary reports \`sing-box version ${VERSION#v}\`.
+
+          Source: upstream release $TAG plus the patches, attached to this release.
+
+          Upstream release: https://github.com/SagerNet/sing-box/releases/tag/$TAG" \
+            dist/*.tar.gz dist/*.patch dist/checksums.sha256

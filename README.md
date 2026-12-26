@@ -36,3 +36,33 @@ mbox 使用带来源前缀的 tag，例如 `mbox-v1.13.13`：
 归档内的可执行文件仍命名为 `sing-box`。
 
 每个 Release 均包含对应两个归档的 `checksums.sha256`。也可在 Actions 页面分别手动触发 workflow。
+
+## Patched build
+
+`build-patched.yml` builds the upstream release named in `UPSTREAM_PATCHED`
+with every file of `patches/` applied, in the order of their names, and
+releases it under `<tag>+sb.<N>` (for example `v1.14.11+sb.1`). `N` is the
+patch level the patches carry — each patch's header ends its first line with
+`(patch level sb.<N>)`, and the release uses the highest.
+
+The patched release ships the same build tags and archive layout as the plain
+build, so it is a drop-in replacement for the plain release of the same tag;
+the only differences are the applied patches and the `+sb.<N>` build metadata
+the binary reports (`sing-box version 1.14.11+sb.1`). The version metadata is
+set at build time through `-ldflags -X .../constant.Version=`, not by a patch,
+so the patches change only behaviour.
+
+Each `patches/*.patch` header explains what it changes, why, and the upstream
+release it was made against (`Upstream: SagerNet/sing-box <tag>`). sing-box is
+fetched by its release tag, which the Go checksum database verifies for the
+consumer, so the header names the tag and no commit. `git apply` skips the
+header text and applies the diffs below it.
+
+Run the workflow by hand (Actions → "Build patched sing-box" → Run workflow).
+Leave `publish` off for a dry build kept as a run artifact; turn it on to
+create the release. A release tag is published once — other patch contents
+need a new patch level, which makes a new tag.
+
+The release attaches, besides the two `linux-<arch>` archives and
+`checksums.sha256`, a byte-for-byte copy of each `patches/*.patch`, so a
+consumer can check the published build was made from exactly these patches.
