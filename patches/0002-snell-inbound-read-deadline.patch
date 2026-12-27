@@ -1,0 +1,74 @@
+snell-inbound-read-deadline.patch (patch level sb.2)
+
+Upstream: SagerNet/sing-box v1.14.11
+
+The behavior this fixes is as old as the Snell inbound itself, which first
+shipped in v1.14.0-alpha.38; v1.15.0-beta.6 still has it.
+
+What it fixes:
+- With a route rule whose action is sniff, a TCP connection to a Snell inbound
+  (v5 and v6, with and without connection reuse) was dropped when the client's
+  first payload arrived in pieces and the sniff timeout ran out between two
+  pieces of one record, as it does after a lost segment. A payload larger than
+  its first record (a big TLS ClientHello) is exposed for longer, because the
+  sniffer goes on to the next record under the same deadline. A record that
+  comes whole was not affected, however late it came. The server logs "open
+  shaped header: cipher: message authentication failed" (v6) or "open record
+  header: cipher: message authentication failed" (v5).
+- The cause: PeekStream (common/sniff/sniff.go) reads the first payload under a
+  300ms read deadline. The record readers of sing-snell read a record header,
+  its padding and its body with a ReadFullFrom call each; when the deadline
+  fires inside one of them, the bytes already taken from the TCP connection are
+  gone, and the next read decrypts from the middle of a record.
+- The router has a remedy for such connections: routeConnection
+  (route/route.go) wraps a connection in deadline.NewConn when
+  deadline.NeedAdditionalReadDeadline says it needs one. The wrapper lets a
+  read that is under way at the deadline go on in the background, and the next
+  read gets its result. A protocol asks for it by declaring
+  NeedAdditionalReadDeadline on its connection type; sing-snell declares it on
+  its client types only, so for the server types the question falls through to
+  the raw TCP connection, which needs none.
+
+What it changes:
+- protocol/snell/inbound.go newConnection: the connection is wrapped in
+  deadline.NewConn before it goes to the router. The router does not wrap it a
+  second time, and the copy after routing drops the wrapper once no read is
+  pending and no deadline is set, as for any other wrapped connection.
+- Nothing else changes: only TCP connections of a Snell inbound pass this line.
+  UDP over Snell (newPacketConnection), the Snell outbound and every other
+  inbound are as before. Shadowsocks, VMess and VLESS need nothing here: their
+  server connection types declare it, so the router wraps them itself.
+- The declaration belongs in sing-snell (its server connection types); drop
+  this patch when moving to a release whose sing-snell has it.
+
+Version mark:
+- Raises the patch level from sb.1 to sb.2. The level is stamped into
+  constant.Version at build time and is not part of the diff;
+  0001-no-early-conn-write-wait.patch says how to read it.
+
+Applying: the patches here apply in the order of their file names, this one on
+top of 0001-no-early-conn-write-wait.patch. git apply skips this text.
+
+diff --git a/protocol/snell/inbound.go b/protocol/snell/inbound.go
+index 2d93007..ccccd92 100644
+--- a/protocol/snell/inbound.go
++++ b/protocol/snell/inbound.go
+@@ -16,6 +16,7 @@ import (
+ 	"github.com/sagernet/sing-snell/snellv5"
+ 	"github.com/sagernet/sing-snell/snellv6"
+ 	"github.com/sagernet/sing/common/auth"
++	"github.com/sagernet/sing/common/bufio/deadline"
+ 	E "github.com/sagernet/sing/common/exceptions"
+ 	F "github.com/sagernet/sing/common/format"
+ 	"github.com/sagernet/sing/common/logger"
+@@ -184,6 +185,10 @@ func (h *Inbound) newConnection(ctx context.Context, conn net.Conn, metadata ada
+ 	} else {
+ 		h.logger.InfoContext(ctx, "inbound connection to ", metadata.Destination)
+ 	}
++	// A read deadline that fires inside a record loses the bytes already read,
++	// and the server connection types of sing-snell do not say so, so the
++	// router would not add this wrapper itself.
++	conn = deadline.NewConn(conn)
+ 	h.router.RouteConnectionEx(ctx, conn, metadata, onClose)
+ }
+ 

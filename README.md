@@ -41,16 +41,27 @@ mbox 使用带来源前缀的 tag，例如 `mbox-v1.13.13`：
 
 `build-patched.yml` builds the upstream release named in `UPSTREAM_PATCHED`
 with every file of `patches/` applied, in the order of their names, and
-releases it under `<tag>+sb.<N>` (for example `v1.14.11+sb.1`). `N` is the
+releases it under `<tag>+sb.<N>` (for example `v1.14.11+sb.2`). `N` is the
 patch level the patches carry — each patch's header ends its first line with
 `(patch level sb.<N>)`, and the release uses the highest.
 
 The patched release ships the same build tags and archive layout as the plain
 build, so it is a drop-in replacement for the plain release of the same tag;
 the only differences are the applied patches and the `+sb.<N>` build metadata
-the binary reports (`sing-box version 1.14.11+sb.1`). The version metadata is
+the binary reports (`sing-box version 1.14.11+sb.2`). The version metadata is
 set at build time through `-ldflags -X .../constant.Version=`, not by a patch,
 so the patches change only behaviour.
+
+The patches in this build, in the order they are applied:
+
+- `0001-no-early-conn-write-wait.patch` (since `sb.1`): an outbound whose
+  handshake travels with its first write no longer waits up to 300ms for the
+  client's first payload. Connections to servers that speak first (SSH, SMTP,
+  MySQL) get their first byte without that delay.
+- `0002-snell-inbound-read-deadline.patch` (since `sb.2`): a TCP connection to a
+  Snell inbound is no longer dropped when a `sniff` rule is in effect and the
+  client's first payload arrives in pieces with a pause in the middle of a
+  record.
 
 Each `patches/*.patch` header explains what it changes, why, and the upstream
 release it was made against (`Upstream: SagerNet/sing-box <tag>`). sing-box is
