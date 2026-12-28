@@ -41,16 +41,17 @@ mbox 使用带来源前缀的 tag，例如 `mbox-v1.13.13`：
 
 `build-patched.yml` builds the upstream release named in `UPSTREAM_PATCHED`
 with every file of `patches/` applied, in the order of their names, and
-releases it under `<tag>+sb.<N>` (for example `v1.14.11+sb.4`). `N` is the
+releases it under `<tag>+sb.<N>` (for example `v1.14.11+sb.5`). `N` is the
 patch level the patches carry — each patch's header ends its first line with
 `(patch level sb.<N>)`, and the release uses the highest.
 
 The patched release ships the same build tags and archive layout as the plain
 build, so it is a drop-in replacement for the plain release of the same tag;
 the only differences are the applied patches and the `+sb.<N>` build metadata
-the binary reports (`sing-box version 1.14.11+sb.4`). The version metadata is
+the binary reports (`sing-box version 1.14.11+sb.5`). The version metadata is
 set at build time through `-ldflags -X .../constant.Version=`, not by a patch,
-so the patches change only behaviour.
+so the patches change only behaviour. A configuration for the plain build works
+unchanged; one that uses `v6_only` (see `0005` below) needs a patched build.
 
 The patches in this build, in the order they are applied:
 
@@ -74,6 +75,11 @@ The patches in this build, in the order they are applied:
   sending first. The destination still gets the rest of the upload, and the
   client gets its answer. What the client's own core closes whole is not covered:
   sing-box as the client does so when the application ends its sending first.
+- `0005-listen-v6-only.patch` (since `sb.5`): a new listen field, `v6_only`. An
+  inbound that listens on `::` and has it set to `true` answers on IPv6 only, so
+  another inbound can listen on one IPv4 address of the same port. Without the
+  field nothing changes: `::` takes IPv4 as well. The plain build refuses a
+  configuration that carries the field.
 
 Each `patches/*.patch` header explains what it changes, why, and the upstream
 release it was made against (`Upstream: SagerNet/sing-box <tag>`). sing-box is
