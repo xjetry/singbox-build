@@ -1,0 +1,221 @@
+name: Build patched mbox
+
+# Builds enfein/mbox at the upstream tag named in UPSTREAM_PATCHED_MBOX with
+# every file of patches-mbox/ applied, in the order of their names, and releases
+# it under mbox-<tag>+sb.<N>, where N is the patch level the patches carry. It is
+# build-patched.yml for mbox; the patches of patches/ are made against sing-box
+# and do not apply here. Started by hand; with publish it creates the release,
+# otherwise the build is only kept as an artifact of the run. A tag is released
+# once: other contents need a new patch level, which makes a new tag.
+# build-mbox.yml goes on releasing the plain build of every new upstream tag.
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Create the release (otherwise the build is only kept as an artifact of this run)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-patched-mbox
+  cancel-in-progress: false
+
+env:
+  # The Go toolchain the plain mbox-v1.13.13 release was built with. Under Go
+  # 1.27 this release does not compile with its default tags: go-json-experiment,
+  # which it uses through Tailscale, no longer fits the standard library's
+  # encoding/json/v2.
+  GO_VERSION: '1.26.5'
+  # Patches apply in byte order of their names, whatever the runner's locale.
+  LC_ALL: C
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.up.outputs.tag }}
+      version: ${{ steps.patch.outputs.version }}
+      release_tag: ${{ steps.patch.outputs.release_tag }}
+      build_tags: ${{ steps.conf.outputs.build_tags }}
+    steps:
+      - name: Checkout this repository
+        uses: actions/checkout@v4
+        with:
+          path: build-repo
+
+      - name: Read the upstream tag
+        id: up
+        run: |
+          set -euo pipefail
+          tag="$(cat build-repo/UPSTREAM_PATCHED_MBOX)"
+          [ -n "$tag" ] || { echo "UPSTREAM_PATCHED_MBOX must hold the upstream tag to patch, e.g. v1.13.13" >&2; exit 1; }
+          # Each patch names the upstream release it was made against; it has to
+          # be the one UPSTREAM_PATCHED_MBOX names. mbox is fetched by tag, which
+          # the Go checksum database verifies for the consumer, so the header
+          # names the tag and no commit.
+          for patch in build-repo/patches-mbox/*.patch; do
+            grep -qxF "Upstream: enfein/mbox $tag" "$patch" ||
+              { echo "$patch was not made against $tag; update its Upstream line or UPSTREAM_PATCHED_MBOX" >&2; exit 1; }
+          done
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout mbox ${{ steps.up.outputs.tag }}
+        uses: actions/checkout@v4
+        with:
+          repository: enfein/mbox
+          ref: ${{ steps.up.outputs.tag }}
+          path: mbox
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          check-latest: false
+          cache-dependency-path: mbox/go.sum
+
+      - name: Load build configuration
+        id: conf
+        working-directory: mbox
+        run: |
+          set -euo pipefail
+          # The tags the plain mbox-v1.13.13 release was built with, which has no
+          # NaiveProxy outbound and ships no libcronet.so: the patched release
+          # differs from it by the patches only. When UPSTREAM_PATCHED_MBOX moves
+          # to a release whose plain build has NaiveProxy (build-mbox.yml), take
+          # the tags, libcronet.so and GO_VERSION from that plain build again.
+          echo "build_tags=$(cat release/DEFAULT_BUILD_TAGS_OTHERS),with_v2ray_api" >> "$GITHUB_OUTPUT"
+          echo "ldflags=$(cat release/LDFLAGS)" >> "$GITHUB_OUTPUT"
+
+      - name: Apply the patches
+        id: patch
+        env:
+          TAG: ${{ steps.up.outputs.tag }}
+        run: |
+          set -euo pipefail
+          # The source as upstream has it, to check below that a patch took.
+          cp -R mbox upstream
+          for patch in "$GITHUB_WORKSPACE"/build-repo/patches-mbox/*.patch; do
+            name="$(basename "$patch")"
+            echo "applying $name"
+            git -C mbox apply --whitespace=nowarn "$patch"
+            # A skipped patch would build an unpatched mbox that reports the
+            # patched version, so every file the patch names has to differ.
+            for file in $(sed -n 's|^+++ b/||p' "$patch"); do
+              if cmp -s "upstream/$file" "mbox/$file"; then
+                echo "git apply took $name and left $file as upstream has it" >&2; exit 1
+              fi
+            done
+          done
+          rm -rf upstream
+          # The patch level is the highest sb.<N> the patch headers carry (each
+          # header's first line ends "(patch level sb.<N>)"). It rides
+          # constant.Version through -ldflags at build time (see the build step).
+          level="$(grep -hoE '\(patch level sb\.[0-9]+\)' "$GITHUB_WORKSPACE"/build-repo/patches-mbox/*.patch | grep -oE 'sb\.[0-9]+' | sort -t. -k2 -n | tail -1)"
+          [ -n "$level" ] || { echo "no patch carries a (patch level sb.N) header" >&2; exit 1; }
+          version="$TAG+$level"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "release_tag=mbox-$version" >> "$GITHUB_OUTPUT"
+          echo "building mbox $version"
+
+      - name: Refuse a version already released here
+        if: inputs.publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.patch.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          # The list is read first, so an API failure stops the run instead of
+          # reading as "not released".
+          tags="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name')"
+          if grep -qxF "$RELEASE_TAG" <<<"$tags"; then
+            echo "release $RELEASE_TAG already exists; raise the patch level to publish other contents" >&2
+            exit 1
+          fi
+
+      - name: Build
+        working-directory: mbox
+        env:
+          VERSION: ${{ steps.patch.outputs.version }}
+          BUILD_TAGS: ${{ steps.conf.outputs.build_tags }}
+          LDFLAGS: ${{ steps.conf.outputs.ldflags }}
+          CGO_ENABLED: '0'
+        run: |
+          set -euo pipefail
+          plain="${VERSION#v}"
+          dist="$GITHUB_WORKSPACE/dist"
+          mkdir -p "$dist"
+          for arch in amd64 arm64; do
+            echo "::group::build linux/$arch"
+            name="mbox-$plain-linux-$arch"
+            mkdir -p "$dist/$name"
+            GOOS=linux GOARCH="$arch" go build -v -trimpath \
+              -tags "$BUILD_TAGS" \
+              -ldflags "-X github.com/sagernet/sing-box/constant.Version=$plain $LDFLAGS -s -w -buildid=" \
+              -o "$dist/$name/sing-box" ./cmd/sing-box
+            tar -C "$dist" -czf "$dist/$name.tar.gz" "$name"
+            rm -r "${dist:?}/${name:?}"
+            echo "::endgroup::"
+          done
+          # The runner is amd64: unpack the built archive and check the binary
+          # reports the marked version. mbox prints it as sing-box does.
+          tmp="$(mktemp -d)"
+          tar -C "$tmp" -xzf "$dist/mbox-$plain-linux-amd64.tar.gz"
+          got="$("$tmp/mbox-$plain-linux-amd64/sing-box" version | sed -n 1p)"
+          case "$got" in
+            "sing-box version $plain") echo "built: $got" ;;
+            *) echo "built mbox reports \"$got\", want \"sing-box version $plain\"" >&2; exit 1 ;;
+          esac
+          cp "$GITHUB_WORKSPACE"/build-repo/patches-mbox/*.patch "$dist/"
+          (cd "$dist" && sha256sum ./*.tar.gz ./*.patch > checksums.sha256)
+          ls -lh "$dist"
+          cat "$dist/checksums.sha256"
+
+      - name: Keep the build
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.patch.outputs.release_tag }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    if: inputs.publish
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Fetch the build
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.build.outputs.release_tag }}
+          path: dist
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.build.outputs.release_tag }}
+          TAG: ${{ needs.build.outputs.tag }}
+          VERSION: ${{ needs.build.outputs.version }}
+          BUILD_TAGS: ${{ needs.build.outputs.build_tags }}
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum -c checksums.sha256)
+          patches="$(cd dist && printf -- '- %s\n' *.patch)"
+          # --latest=false: the plain sing-box build of the newest upstream
+          # release stays the repository's latest release.
+          gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --latest=false \
+            --title "mbox $VERSION" \
+            --notes "mbox $TAG with these patches applied in order; the header of each says what it changes and why:
+
+          $patches
+
+          Built with tags: \`$BUILD_TAGS\`. The version metadata +sb.<N> rides constant.Version through -ldflags; the binary reports \`sing-box version ${VERSION#v}\`.
+
+          Source: upstream release $TAG plus the patches, attached to this release.
+
+          Upstream release: https://github.com/enfein/mbox/releases/tag/$TAG" \
+            dist/*.tar.gz dist/*.patch dist/checksums.sha256

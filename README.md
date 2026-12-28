@@ -100,3 +100,32 @@ need a new patch level, which makes a new tag.
 The release attaches, besides the two `linux-<arch>` archives and
 `checksums.sha256`, a byte-for-byte copy of each `patches/*.patch`, so a
 consumer can check the published build was made from exactly these patches.
+
+### Patched mbox
+
+`build-patched-mbox.yml` does the same for mbox: it builds the upstream release
+named in `UPSTREAM_PATCHED_MBOX` with every file of `patches-mbox/` applied and
+releases it under `mbox-<tag>+sb.<N>` (for example `mbox-v1.13.13+sb.1`). Its
+patches and patch levels are its own; those of `patches/` are made against
+sing-box and are not in this build. The header of each names the release it was
+made against (`Upstream: enfein/mbox <tag>`).
+
+- `0001-listen-v6-only.patch` (since `sb.1`): the same `v6_only` listen field as
+  sing-box's `0005` above. The mieru inbound does not look at it.
+
+The build tags and the Go version are those of the plain `mbox-v1.13.13` release,
+which has no NaiveProxy outbound; the archive holds the binary alone, without
+`libcronet.so`. When `UPSTREAM_PATCHED_MBOX` moves to a release whose plain build
+has NaiveProxy, take the tags, `libcronet.so` and the Go version from that plain
+build again.
+The binary is still named `sing-box` and reports
+`sing-box version 1.13.13+sb.1`.
+
+Run it by hand in the same way (Actions → "Build patched mbox" → Run workflow).
+
+### New upstream releases
+
+The patched builds do not follow new upstream releases. The scheduled workflows
+go on releasing the plain build of each one; a patched build of it exists only
+after the patches were carried over to it, `UPSTREAM_PATCHED` or
+`UPSTREAM_PATCHED_MBOX` was changed, and the workflow was run by hand.

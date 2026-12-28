@@ -1,0 +1,110 @@
+listen-v6-only.patch (patch level sb.1)
+
+Upstream: enfein/mbox v1.13.13
+
+What it fixes:
+- An inbound that listens on "::" always takes IPv4 as well: the net package
+  opens the unspecified IPv6 address as one socket for both families and turns
+  IPV6_V6ONLY off on it, whatever net.ipv6.bindv6only says. No listen field
+  asks for IPv6 only.
+- So a configuration cannot serve one IPv4 address and every IPv6 address on
+  the same port. With one inbound on 192.0.2.1 and another on "::", whichever
+  is opened second fails with "bind: address already in use" and the process
+  does not start. An inbound on "::" alone starts, but answers on every IPv4
+  address of the host too.
+
+What it changes:
+- option/inbound.go: the listen fields get "v6_only", a boolean that is false
+  when absent.
+- common/listener: with v6_only the TCP and UDP sockets of an inbound are
+  opened as "tcp6" and "udp6", for which the net package sets IPV6_V6ONLY. The
+  inbound then answers on IPv6 only, and the IPv4 addresses of the port are
+  free for other inbounds and other programs. TCP Fast Open goes the same way.
+- v6_only is for an IPv6 listen address. With an IPv4 one `check` accepts the
+  configuration and the process does not start: "address 192.0.2.1: no suitable
+  address found". With listen left out it is the same for the default listen
+  address: "address 127.0.0.1: no suitable address found".
+- On a host whose kernel has no IPv6 (ipv6.disable=1 on its command line) an
+  inbound with v6_only does not start either: "address family not supported by
+  protocol". Without the field, "::" serves IPv4 alone there. Where IPv6 is
+  only turned off by the disable_ipv6 sysctl, both start.
+- Without v6_only nothing changes. A build without this patch refuses any
+  configuration that carries the field: unknown field "v6_only".
+- Not changed: the mieru inbound opens its sockets itself, not through
+  common/listener, and does not look at v6_only.
+- Drop this patch when moving to a release that has a listen field of its own
+  for this, and rename the field in the configurations to that one.
+
+Version mark:
+- The build stamps github.com/sagernet/sing-box/constant.Version (the package
+  path mbox's module declares) via -ldflags with the upstream version plus
+  "+sb.<N>" build metadata (N the patch level), so `sing-box version` reports
+  e.g. "sing-box version 1.13.13+sb.1". A build reporting no "+sb.<N>" is not
+  patched. Raise N whenever this patch changes.
+
+Applying: git apply skips this text.
+
+diff --git a/common/listener/listen_network.go b/common/listener/listen_network.go
+new file mode 100644
+index 0000000..6f6ed85
+--- /dev/null
++++ b/common/listener/listen_network.go
+@@ -0,0 +1,17 @@
++package listener
++
++import (
++	"net/netip"
++
++	M "github.com/sagernet/sing/common/metadata"
++)
++
++// listenNetwork is the network the socket of l on addr is opened with. With
++// v6_only it ends in "6", for which the net package sets IPV6_V6ONLY on the
++// socket and refuses an IPv4 address.
++func (l *Listener) listenNetwork(network string, addr netip.Addr) string {
++	if l.listenOptions.V6Only {
++		return network + "6"
++	}
++	return M.NetworkFromNetAddr(network, addr)
++}
+diff --git a/common/listener/listener_tcp.go b/common/listener/listener_tcp.go
+index 54d84a6..d53a8ef 100644
+--- a/common/listener/listener_tcp.go
++++ b/common/listener/listener_tcp.go
+@@ -69,9 +69,9 @@ func (l *Listener) ListenTCP() (net.Listener, error) {
+ 		if l.listenOptions.TCPFastOpen {
+ 			var tfoConfig tfo.ListenConfig
+ 			tfoConfig.ListenConfig = listenConfig
+-			return tfoConfig.Listen(l.ctx, M.NetworkFromNetAddr(N.NetworkTCP, bindAddr.Addr), bindAddr.String())
++			return tfoConfig.Listen(l.ctx, l.listenNetwork(N.NetworkTCP, bindAddr.Addr), bindAddr.String())
+ 		} else {
+-			return listenConfig.Listen(l.ctx, M.NetworkFromNetAddr(N.NetworkTCP, bindAddr.Addr), bindAddr.String())
++			return listenConfig.Listen(l.ctx, l.listenNetwork(N.NetworkTCP, bindAddr.Addr), bindAddr.String())
+ 		}
+ 	})
+ 	if err != nil {
+diff --git a/common/listener/listener_udp.go b/common/listener/listener_udp.go
+index e689c8b..13b171e 100644
+--- a/common/listener/listener_udp.go
++++ b/common/listener/listener_udp.go
+@@ -47,7 +47,7 @@ func (l *Listener) ListenUDP() (net.PacketConn, error) {
+ 		})
+ 	}
+ 	udpConn, err := ListenNetworkNamespace[net.PacketConn](l.listenOptions.NetNs, func() (net.PacketConn, error) {
+-		return listenConfig.ListenPacket(l.ctx, M.NetworkFromNetAddr(N.NetworkUDP, bindAddr.Addr), bindAddr.String())
++		return listenConfig.ListenPacket(l.ctx, l.listenNetwork(N.NetworkUDP, bindAddr.Addr), bindAddr.String())
+ 	})
+ 	if err != nil {
+ 		return nil, err
+diff --git a/option/inbound.go b/option/inbound.go
+index 21497a3..156e14e 100644
+--- a/option/inbound.go
++++ b/option/inbound.go
+@@ -69,6 +69,7 @@ type ListenOptions struct {
+ 	BindInterface        string             `json:"bind_interface,omitempty"`
+ 	RoutingMark          FwMark             `json:"routing_mark,omitempty"`
+ 	ReuseAddr            bool               `json:"reuse_addr,omitempty"`
++	V6Only               bool               `json:"v6_only,omitempty"`
+ 	NetNs                string             `json:"netns,omitempty"`
+ 	DisableTCPKeepAlive  bool               `json:"disable_tcp_keep_alive,omitempty"`
+ 	TCPKeepAlive         badoption.Duration `json:"tcp_keep_alive,omitempty"`
