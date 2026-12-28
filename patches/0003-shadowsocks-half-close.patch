@@ -1,0 +1,166 @@
+shadowsocks-half-close.patch (patch level sb.3)
+
+Upstream: SagerNet/sing-box v1.14.11
+
+Before v1.14.2 a half-closed connection was cut with every protocol. v1.14.2
+fixed it for the others; v1.15.0-beta.6 still cuts it for Shadowsocks.
+
+What it fixes:
+- A TCP connection through Shadowsocks (AEAD, 2022, and the stream methods of
+  the outbound) was cut when one side ended its sending first, although the
+  other side was still sending. The same connection through direct, SOCKS or
+  VLESS was complete.
+- Shadowsocks outbound: a client that sends its request, ends its sending side
+  and then reads the answer got a truncated answer, or none at all, followed by
+  a normal end of stream and no error.
+- Shadowsocks inbound: a destination that answers and ends its sending side
+  before it has read the whole upload got only the part already on its way, and
+  the client's connection was closed under it. A client still uploading could
+  lose the answer too, for example the refusal of an upload that is too large.
+- The cause: when one direction of a connection has ended, finishConnectionCopy
+  (route/conn.go) half-closes the other side if that side has a CloseWrite, and
+  closes it whole if it has not. The connection types of sing-shadowsocks (the
+  inbound) and sing-shadowsocks2 (the outbound) have none, and do not say they
+  can be replaced by the TCP connection below them.
+- It is not a limit of the protocol: a direction of a Shadowsocks stream ends
+  with the FIN of the TCP connection that carries it.
+
+What it changes:
+- protocol/shadowsocks/half_close.go (new): a connection that wraps the one of
+  the method and whose CloseWrite half-closes the connection below. Where that
+  one cannot be half-closed the whole connection is closed, as before.
+- protocol/shadowsocks/outbound.go shadowsocksDialer.DialContext,
+  protocol/shadowsocks/inbound.go Inbound.newConnection and
+  protocol/shadowsocks/inbound_multi.go MultiInbound.newConnection use it. The
+  relay inbound passes the TCP connection on as it is and needs nothing.
+- A connection now stays open until both sides have ended, as with any other
+  protocol that can be half-closed. If one side has ended and the other neither
+  sends nor closes, it stays open with nothing to end it.
+- Not changed, and still cut: Shadowsocks over ShadowTLS, whichever side ends
+  its sending first; an outbound with the obfs or WebSocket plugin, when the
+  client does; multiplexed Shadowsocks, with smux whichever side does and with
+  h2mux when the destination does. With yamux it was not cut before either.
+- Nothing else changes: UDP and the method none are as before, and so is a
+  connection neither side half-closes.
+- The CloseWrite belongs in sing-shadowsocks and sing-shadowsocks2 (their
+  connection types); drop this patch when moving to a release where both have
+  it.
+
+Version mark:
+- Raises the patch level from sb.2 to sb.3. The level is stamped into
+  constant.Version at build time and is not part of the diff;
+  0001-no-early-conn-write-wait.patch says how to read it.
+
+Applying: the patches here apply in the order of their file names; this one
+touches files no other patch does. git apply skips this text.
+
+diff --git a/protocol/shadowsocks/half_close.go b/protocol/shadowsocks/half_close.go
+new file mode 100644
+index 0000000..c1bc6e4
+--- /dev/null
++++ b/protocol/shadowsocks/half_close.go
+@@ -0,0 +1,66 @@
++package shadowsocks
++
++import (
++	"net"
++
++	"github.com/sagernet/sing/common"
++	"github.com/sagernet/sing/common/bufio"
++	N "github.com/sagernet/sing/common/network"
++)
++
++// halfCloseConn gives a Shadowsocks connection CloseWrite. Shadowsocks ends one
++// direction with the FIN of the connection below it, but the connection types
++// of sing-shadowsocks and sing-shadowsocks2 do not say so, and the copy after
++// routing closes a connection that has no CloseWrite whole.
++type halfCloseConn struct {
++	N.ExtendedConn
++	conn      net.Conn
++	transport net.Conn
++}
++
++func newHalfCloseConn(conn net.Conn, transport net.Conn) net.Conn {
++	return &halfCloseConn{bufio.NewExtendedConn(conn), conn, transport}
++}
++
++// newHalfCloseServerConn does it for the connection a Shadowsocks service hands
++// over. The one of the method none is the connection of the client itself, or
++// can be replaced by it, and is half-closed without this.
++func newHalfCloseServerConn(conn net.Conn) net.Conn {
++	if withUpstream, isWrapped := conn.(common.WithUpstream); isWrapped {
++		if transport, isConn := withUpstream.Upstream().(net.Conn); isConn {
++			return newHalfCloseConn(conn, transport)
++		}
++	}
++	return conn
++}
++
++// CloseWrite closes the whole connection when the one below it cannot be half
++// closed, as some plugins cannot: the peer would never see the end.
++func (c *halfCloseConn) CloseWrite() error {
++	writer, _ := N.UnwrapCountWriter(c.transport, nil)
++	if duplexConn, isDuplex := N.UnwrapWriter(writer).(N.WriteCloser); isDuplex {
++		return duplexConn.CloseWrite()
++	}
++	return c.Close()
++}
++
++// CreateVectorisedWriter keeps the vectorised write of the connection inside,
++// which the inbound of 2022 has.
++func (c *halfCloseConn) CreateVectorisedWriter() (N.VectorisedWriter, bool) {
++	return bufio.CreateVectorisedWriter(c.conn)
++}
++
++func (c *halfCloseConn) ReaderReplaceable() bool {
++	return true
++}
++
++// WriterReplaceable is the answer of the connection inside: the one of the
++// method none can be replaced once its request is written.
++func (c *halfCloseConn) WriterReplaceable() bool {
++	conn, isReplaceable := c.conn.(N.WriterWithUpstream)
++	return isReplaceable && conn.WriterReplaceable()
++}
++
++func (c *halfCloseConn) Upstream() any {
++	return c.conn
++}
+diff --git a/protocol/shadowsocks/inbound.go b/protocol/shadowsocks/inbound.go
+index df23bb1..7549b86 100644
+--- a/protocol/shadowsocks/inbound.go
++++ b/protocol/shadowsocks/inbound.go
+@@ -133,7 +133,7 @@ func (h *Inbound) newConnection(ctx context.Context, conn net.Conn, metadata ada
+ 	h.logger.InfoContext(ctx, "inbound connection to ", metadata.Destination)
+ 	metadata.Inbound = h.Tag()
+ 	metadata.InboundType = h.Type()
+-	return h.router.RouteConnection(ctx, conn, metadata)
++	return h.router.RouteConnection(ctx, newHalfCloseServerConn(conn), metadata)
+ }
+ 
+ func (h *Inbound) newPacketConnection(ctx context.Context, conn N.PacketConn, metadata adapter.InboundContext) error {
+diff --git a/protocol/shadowsocks/inbound_multi.go b/protocol/shadowsocks/inbound_multi.go
+index 858c503..870b650 100644
+--- a/protocol/shadowsocks/inbound_multi.go
++++ b/protocol/shadowsocks/inbound_multi.go
+@@ -170,6 +170,7 @@ func (h *MultiInbound) newConnection(ctx context.Context, conn net.Conn, metadat
+ 	metadata.InboundType = h.Type()
+ 	//nolint:staticcheck
+ 	metadata.InboundDetour = h.listener.ListenOptions().Detour
++	conn = newHalfCloseServerConn(conn)
+ 	//nolint:staticcheck
+ 	if h.tracker != nil {
+ 		conn = h.tracker.TrackConnection(conn, metadata)
+diff --git a/protocol/shadowsocks/outbound.go b/protocol/shadowsocks/outbound.go
+index 08f16c1..60c4f63 100644
+--- a/protocol/shadowsocks/outbound.go
++++ b/protocol/shadowsocks/outbound.go
+@@ -182,7 +182,7 @@ func (h *shadowsocksDialer) DialContext(ctx context.Context, network string, des
+ 		if err != nil {
+ 			return nil, err
+ 		}
+-		return h.method.DialEarlyConn(outConn, destination), nil
++		return newHalfCloseConn(h.method.DialEarlyConn(outConn, destination), outConn), nil
+ 	case N.NetworkUDP:
+ 		outConn, err := h.dialer.DialContext(ctx, N.NetworkUDP, h.serverAddr)
+ 		if err != nil {
