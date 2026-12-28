@@ -1,0 +1,94 @@
+quic-inbound-half-close.patch (patch level sb.4)
+
+Upstream: SagerNet/sing-box v1.14.11
+Module: github.com/sagernet/sing-quic v0.7.2-0.20261222105445-4e091c605615
+
+The files below are those of the module named above, at the version sing-box's
+go.mod at the upstream release asks for, not those of sing-box. Building needs
+a copy of that module with this patch applied and a replace directive in
+sing-box's go.mod that points at the copy; go.sum stays as it is.
+
+What it fixes:
+- A TCP connection through a Hysteria2 or TUIC inbound was cut when the
+  destination ended its sending first, although the client was still sending:
+  the destination got only the part of the upload already on its way. The same
+  connection through a VLESS inbound was complete.
+- A client still uploading could lose the answer too, for example the refusal
+  of an upload that is too large: the inbound sent all of it, but told the
+  client to stop sending in the same moment, and the client's core closed the
+  application's connection before it had handed the answer over. Seen with
+  sing-box v1.14.11 and mihomo v1.19.34 as the client.
+- The cause: when one direction of a connection has ended, finishConnectionCopy
+  (route/conn.go of sing-box) half-closes the other side if that side has a
+  CloseWrite, and closes it whole if it has not. The connection types of the two
+  inbounds have none, and their Close cancels the reading of the QUIC stream
+  before it ends the sending.
+- It is not a limit of the transport: each direction of a QUIC stream ends on
+  its own.
+
+What it changes:
+- hysteria2/service.go and tuic/service.go: serverConn, the connection a client
+  opens through the inbound, gets a CloseWrite that ends the sending direction
+  of its stream and leaves the reading as it is.
+- A connection now stays open until both sides have ended, as with any other
+  protocol that can be half-closed. If the destination has ended and the client
+  neither sends nor closes, it stays open for as long as the client keeps the
+  QUIC connection. When the client is gone without closing it, the idle timeout
+  of the QUIC connection ends both. Measured with the default 30 seconds: 36 and
+  37 seconds after the client was killed, since the time starts again with the
+  first keep-alive or heartbeat the inbound sends after it last heard from the
+  client.
+- Not changed: what the client's core closes whole on its own side, where the
+  inbound has no say. sing-box v1.14.11 as the client does so when the
+  application ends its sending first, since the outbound types of sing-quic have
+  no CloseWrite either, and that connection is still cut. A core that does so as
+  soon as either direction has ended still loses the rest of an upload.
+- Nothing else changes: UDP, authentication and Close are as before, and so is
+  a connection neither side half-closes.
+- Drop this patch when moving to a sing-box release whose sing-quic has a
+  CloseWrite on both types.
+
+Version mark:
+- Raises the patch level from sb.3 to sb.4. The level is stamped into
+  constant.Version at build time and is not part of the diff;
+  0001-no-early-conn-write-wait.patch says how to read it.
+
+Applying: the patches here apply in the order of their file names; this one
+touches files no other patch does. git apply skips this text.
+
+diff --git a/hysteria2/service.go b/hysteria2/service.go
+index cf453d2..30d2c0b 100644
+--- a/hysteria2/service.go
++++ b/hysteria2/service.go
+@@ -442,6 +442,13 @@ func (c *serverConn) RemoteAddr() net.Addr {
+ 	return M.Socksaddr{}
+ }
+ 
++// CloseWrite ends the sending direction only: the peer reads everything sent
++// before it and then the end of the stream, and what the peer still sends is
++// read on.
++func (c *serverConn) CloseWrite() error {
++	return c.Stream.Close()
++}
++
+ func (c *serverConn) Close() error {
+ 	c.Stream.CancelRead(0)
+ 	err := c.Stream.Close()
+diff --git a/tuic/service.go b/tuic/service.go
+index d4535e7..98802c0 100644
+--- a/tuic/service.go
++++ b/tuic/service.go
+@@ -431,6 +431,13 @@ func (c *serverConn) RemoteAddr() net.Addr {
+ 	return M.Socksaddr{}
+ }
+ 
++// CloseWrite ends the sending direction only: the peer reads everything sent
++// before it and then the end of the stream, and what the peer still sends is
++// read on.
++func (c *serverConn) CloseWrite() error {
++	return c.Stream.Close()
++}
++
+ func (c *serverConn) Close() error {
+ 	c.Stream.CancelRead(0)
+ 	err := c.Stream.Close()

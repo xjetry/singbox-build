@@ -71,16 +71,57 @@ jobs:
           ref: ${{ steps.up.outputs.tag }}
           path: sing-box
 
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          check-latest: false
+          cache-dependency-path: sing-box/go.sum
+
       - name: Apply the patches
         id: patch
         env:
           TAG: ${{ steps.up.outputs.tag }}
+          GOWORK: 'off'
         run: |
           set -euo pipefail
+          # The source as upstream has it, to check below that a patch took.
+          cp -R sing-box upstream
           for patch in "$GITHUB_WORKSPACE"/build-repo/patches/*.patch; do
-            echo "applying $(basename "$patch")"
-            git -C sing-box apply --whitespace=nowarn "$patch"
+            name="$(basename "$patch")"
+            echo "applying $name"
+            # A patch whose header has a "Module: <path> <version>" line is made
+            # against that module of sing-box's go.mod: it is applied to a copy
+            # inside the checkout, which a replace directive points at. The
+            # version has to be the one sing-box selects, since a replace
+            # directive takes the copy whatever its version is.
+            from=upstream; copy=
+            read -r module named <<<"$(sed -n 's/^Module: //p' "$patch")"
+            if [ -n "$module" ]; then
+              selected="$(cd sing-box && GOFLAGS=-mod=readonly go list -m -f '{{.Version}}' "$module")"
+              [ "$named" = "$selected" ] ||
+                { echo "$name was made against $module $named, but sing-box $TAG builds with $selected" >&2; exit 1; }
+              from="$(go mod download -json "$module@$named" | jq -r .Dir)"
+              copy="patched/$module"
+              if [ ! -d "sing-box/$copy" ]; then
+                mkdir -p "sing-box/$copy"
+                cp -R "$from/." "sing-box/$copy"
+                chmod -R u+w "sing-box/$copy"
+                (cd sing-box && go mod edit -replace "$module=./$copy")
+              fi
+            fi
+            # --directory, not a change into the copy: git apply run below the
+            # top of a checkout skips the paths it takes as outside and exits 0.
+            git -C sing-box apply --whitespace=nowarn ${copy:+--directory="$copy"} "$patch"
+            # A skipped patch would build an unpatched sing-box that reports the
+            # patched version, so every file the patch names has to differ.
+            for file in $(sed -n 's|^+++ b/||p' "$patch"); do
+              if cmp -s "$from/$file" "sing-box/${copy:+$copy/}$file"; then
+                echo "git apply took $name and left $file as upstream has it" >&2; exit 1
+              fi
+            done
           done
+          rm -rf upstream
           # The patch level is the highest sb.<N> the patch headers carry (each
           # header's first line ends "(patch level sb.<N>)"). Unlike xray, the
           # level is not a source hunk: it rides constant.Version through
@@ -106,13 +147,6 @@ jobs:
             echo "release $RELEASE_TAG already exists; raise the patch level to publish other contents" >&2
             exit 1
           fi
-
-      - name: Setup Go
-        uses: actions/setup-go@v5
-        with:
-          go-version: ${{ env.GO_VERSION }}
-          check-latest: false
-          cache-dependency-path: sing-box/go.sum
 
       - name: Fetch libcronet.so
         working-directory: sing-box

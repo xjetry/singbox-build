@@ -41,14 +41,14 @@ mbox 使用带来源前缀的 tag，例如 `mbox-v1.13.13`：
 
 `build-patched.yml` builds the upstream release named in `UPSTREAM_PATCHED`
 with every file of `patches/` applied, in the order of their names, and
-releases it under `<tag>+sb.<N>` (for example `v1.14.11+sb.3`). `N` is the
+releases it under `<tag>+sb.<N>` (for example `v1.14.11+sb.4`). `N` is the
 patch level the patches carry — each patch's header ends its first line with
 `(patch level sb.<N>)`, and the release uses the highest.
 
 The patched release ships the same build tags and archive layout as the plain
 build, so it is a drop-in replacement for the plain release of the same tag;
 the only differences are the applied patches and the `+sb.<N>` build metadata
-the binary reports (`sing-box version 1.14.11+sb.3`). The version metadata is
+the binary reports (`sing-box version 1.14.11+sb.4`). The version metadata is
 set at build time through `-ldflags -X .../constant.Version=`, not by a patch,
 so the patches change only behaviour.
 
@@ -67,13 +67,24 @@ The patches in this build, in the order they are applied:
   that does so behind a Shadowsocks outbound gets the whole answer instead of a
   truncated one that ends normally; a destination that does so behind a
   Shadowsocks inbound still gets the rest of the upload, and the client gets its
-  answer.
+  answer. Its header was corrected at `sb.4` and says how; the diffs are those of
+  `sb.3`.
+- `0004-quic-inbound-half-close.patch` (since `sb.4`): a TCP connection through a
+  Hysteria2 or TUIC inbound is no longer cut when the destination ends its
+  sending first. The destination still gets the rest of the upload, and the
+  client gets its answer. What the client's own core closes whole is not covered:
+  sing-box as the client does so when the application ends its sending first.
 
 Each `patches/*.patch` header explains what it changes, why, and the upstream
 release it was made against (`Upstream: SagerNet/sing-box <tag>`). sing-box is
 fetched by its release tag, which the Go checksum database verifies for the
 consumer, so the header names the tag and no commit. `git apply` skips the
 header text and applies the diffs below it.
+
+`0004` is made against a module sing-box builds with, not against sing-box: its
+header names it as well (`Module: <path> <version>`). To build it by hand, apply
+it to a copy of that module and point sing-box's `go.mod` at the copy with
+`go mod edit -replace`; `go.sum` stays as it is.
 
 Run the workflow by hand (Actions → "Build patched sing-box" → Run workflow).
 Leave `publish` off for a dry build kept as a run artifact; turn it on to

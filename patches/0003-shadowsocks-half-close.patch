@@ -2,8 +2,20 @@ shadowsocks-half-close.patch (patch level sb.3)
 
 Upstream: SagerNet/sing-box v1.14.11
 
-Before v1.14.2 a half-closed connection was cut with every protocol. v1.14.2
-fixed it for the others; v1.15.0-beta.6 still cuts it for Shadowsocks.
+Before v1.14.2 a half-closed connection was cut with every protocol. Since then
+it is complete where the connection type has a CloseWrite, and still cut where
+it has none; v1.15.0-beta.6 still cuts it for Shadowsocks. Measured with
+upstream v1.14.11 as both the client and the server, on Linux amd64, ten
+connections for each protocol and each side ending its sending first:
+- Complete, whichever side does: SOCKS, Snell v5 and v6, and VLESS without flow
+  control, plain, over TLS and over HTTPUpgrade with TLS.
+- Cut, whichever side does: Hysteria2, TUIC, AnyTLS and VLESS over WebSocket
+  with TLS.
+
+Corrected at sb.4: in sb.3 the paragraph above read "v1.14.2 fixed it for the
+others", others meaning every protocol but Shadowsocks. The measurement shows
+that four of them were still cut. Only this header changed; the diffs below are
+those of sb.3.
 
 What it fixes:
 - A TCP connection through Shadowsocks (AEAD, 2022, and the stream methods of
